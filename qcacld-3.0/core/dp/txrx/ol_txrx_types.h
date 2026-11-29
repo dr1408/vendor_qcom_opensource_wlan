@@ -1210,7 +1210,11 @@ struct ol_txrx_vdev_t {
 						* this vdev (not "self"
 						* pseudo-peer)
 						*/
-	ol_txrx_rx_fp rx; /* receive function used by this vdev */
+	ol_txrx_rx_fp rx; /* regular receive function used by this vdev */
+#ifdef FEATURE_MONITOR_MODE_SUPPORT
+	/* Native raw-802.11/radiotap monitor delivery callback. */
+	ol_txrx_rx_mon_fp rx_mon;
+#endif
 	ol_txrx_stats_rx_fp stats_rx; /* receive function used by this vdev */
 
 	struct {

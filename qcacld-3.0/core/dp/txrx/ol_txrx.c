@@ -2008,6 +2008,9 @@ ol_txrx_vdev_attach(struct cdp_soc_t *soc_hdl, uint8_t pdev_id,
 	vdev->tx_fl_lwm = 0;
 	vdev->tx_fl_hwm = 0;
 	vdev->rx = NULL;
+#ifdef FEATURE_MONITOR_MODE_SUPPORT
+	vdev->rx_mon = NULL;
+#endif
 	vdev->wait_on_peer_id = OL_TXRX_INVALID_LOCAL_PEER_ID;
 	qdf_mem_zero(&vdev->last_peer_mac_addr,
 			sizeof(union ol_txrx_align_mac_addr_t));
@@ -2111,14 +2114,25 @@ static QDF_STATUS ol_txrx_vdev_register(struct cdp_soc_t *soc_hdl,
 #endif
 	vdev->osif_dev = osif_vdev;
 	vdev->rx = txrx_ops->rx.rx;
+#ifdef FEATURE_MONITOR_MODE_SUPPORT
+	/* OL historically discarded rx.mon here. Keep the native monitor
+	 * callback just as Wi-Fi 3.0 keeps osif_rx_mon, so a WMI management
+	 * copy reaches the same AF_PACKET path as native monitor RX. */
+	vdev->rx_mon = txrx_ops->rx.mon;
+#endif
 	vdev->stats_rx = txrx_ops->rx.stats_rx;
 	vdev->tx_comp = txrx_ops->tx.tx_comp;
 	qdf_spin_unlock_bh(&vdev->pdev->peer_ref_mutex);
 	if (vdev->opmode == wlan_op_mode_monitor ||
 	    QDF_GLOBAL_MONITOR_MODE == cds_get_conparam())
 		QDF_TRACE(QDF_MODULE_ID_TXRX, QDF_TRACE_LEVEL_WARN,
-			  "VIFDIAG OL monitor rx-register vdev=%u rx_cb=%u mon_cb=%u self_peer=%u con_mode=%u",
+			  "VIFMGMT rx-register vdev=%u generic=%u native_in=%u native_saved=%u self_peer=%u con_mode=%u",
 			  vdev_id, !!txrx_ops->rx.rx, !!txrx_ops->rx.mon,
+#ifdef FEATURE_MONITOR_MODE_SUPPORT
+			  !!vdev->rx_mon,
+#else
+			  0,
+#endif
 			  !!vdev->pdev->self_peer, cds_get_conparam());
 	txrx_ops->tx.tx = ol_tx_data;
 
@@ -5758,6 +5772,11 @@ void ol_monitor_mgmt_set_channel(struct cdp_soc_t *soc_hdl, uint8_t id,
 	struct ol_txrx_soc_t *soc = (struct ol_txrx_soc_t *)soc_hdl;
 	struct ol_txrx_pdev_t *pdev;
 	struct ol_txrx_vdev_t *mon;
+	uint32_t old_frequency = 0;
+	uint64_t generation = 0;
+	uint8_t mac_id = 0xff;
+	uint8_t monitor_id = 0xff;
+	bool native_cb = false;
 
 	if (!soc)
 		return;
@@ -5767,15 +5786,20 @@ void ol_monitor_mgmt_set_channel(struct cdp_soc_t *soc_hdl, uint8_t id,
 	qdf_spin_lock_bh(&pdev->peer_ref_mutex);
 	mon = pdev->monitor_vdev;
 	if (mon && mon->vdev_id == id && mon->opmode == wlan_op_mode_monitor) {
+		old_frequency = mon->monitor_mgmt_frequency;
 		mon->monitor_mgmt_frequency = frequency;
 		mon->monitor_mgmt_generation = atomic64_inc_return(&ol_monitor_mgmt_epoch);
-		pr_info_ratelimited("VIFMGMT state vdev=%u mac=%u target=%u dp_pdev=%u freq=%u generation=%llu enabled=%u\n",
-			id, mon->mac_id, WMA_MAC_TO_PDEV_MAP(mon->mac_id),
-			OL_TXRX_PDEV_ID, frequency,
-			(unsigned long long)mon->monitor_mgmt_generation,
-			ol_monitor_wmi_rx);
+		generation = mon->monitor_mgmt_generation;
+		mac_id = mon->mac_id;
+		monitor_id = mon->vdev_id;
+		native_cb = !!mon->rx_mon;
 	}
 	qdf_spin_unlock_bh(&pdev->peer_ref_mutex);
+	if (monitor_id != 0xff)
+		pr_info_ratelimited("VIFMGMT channel-state con=%u vdev=%u mac=%u target=%u old=%u new=%u generation=%llu native_cb=%u wmi_copy=%u\n",
+			cds_get_conparam(), monitor_id, mac_id,
+			WMA_MAC_TO_PDEV_MAP(mac_id), old_frequency, frequency,
+			(unsigned long long)generation, native_cb, ol_monitor_wmi_rx);
 }
 
 /* Snapshot and delivery are serialized with monitor unpublication on detach.
@@ -5797,7 +5821,10 @@ void ol_monitor_mgmt_rx(struct cdp_soc_t *soc_hdl, qdf_nbuf_t frame,
 	bool has_rssi = rssi >= -128 && rssi < 0;
 	const char *reason = "no-monitor";
 
-	if (!ol_monitor_wmi_rx || cds_get_conparam() == QDF_GLOBAL_MONITOR_MODE)
+	/* The Onyx-style WMI bridge exists only for mode 0 coexistence.
+	 * Global monitor (mode 4) retains its established native HTT RX path. */
+	if (!ol_monitor_wmi_rx ||
+	    cds_get_conparam() != QDF_GLOBAL_MISSION_MODE)
 		return;
 	atomic64_inc(&ol_monitor_wmi_seen);
 	if (!soc || !frame) {
@@ -5830,9 +5857,11 @@ void ol_monitor_mgmt_rx(struct cdp_soc_t *soc_hdl, qdf_nbuf_t frame,
 	}
 	qdf_spin_lock_bh(&pdev->peer_ref_mutex);
 	mon = pdev->monitor_vdev;
-	if (!mon || mon->opmode != wlan_op_mode_monitor || !mon->rx ||
-	    !mon->osif_dev || qdf_atomic_read(&mon->delete.detaching))
+	if (!mon || mon->opmode != wlan_op_mode_monitor || !mon->rx_mon ||
+	    !mon->osif_dev || qdf_atomic_read(&mon->delete.detaching)) {
+		reason = "missing-native-monitor-callback";
 		goto unlock_drop;
+	}
 	if (!mon->monitor_mgmt_frequency || mon->monitor_mgmt_frequency != frequency) {
 		reason = "channel-or-not-ready";
 		goto unlock_drop;
@@ -5887,27 +5916,22 @@ void ol_monitor_mgmt_rx(struct cdp_soc_t *soc_hdl, qdf_nbuf_t frame,
 	if (!mon || mon->vdev_id != id || mon->opmode != wlan_op_mode_monitor ||
 	    mon->monitor_mgmt_generation != generation ||
 	    mon->monitor_mgmt_frequency != frequency || mon->mac_id != mac_id ||
-	    qdf_atomic_read(&mon->delete.detaching) || !mon->rx || !mon->osif_dev) {
+	    qdf_atomic_read(&mon->delete.detaching) || !mon->rx_mon ||
+	    !mon->osif_dev) {
 		qdf_spin_unlock_bh(&pdev->peer_ref_mutex);
 		qdf_nbuf_free(copy);
 		atomic64_inc(&ol_monitor_wmi_dropped);
-		pr_info_ratelimited("VIFMGMT drop=stale-generation\n");
+		pr_info_ratelimited("VIFMGMT drop=stale-native-route\n");
 		return;
 	}
 	qdf_nbuf_set_next(copy, NULL);
-	/* HDD consumes the private copy on success, never the WMI original.
-	 * Its early validation failure leaves the copy owned by this caller.
-	 */
-	if (mon->rx(mon->osif_dev, copy) != QDF_STATUS_SUCCESS) {
-		qdf_spin_unlock_bh(&pdev->peer_ref_mutex);
-		qdf_nbuf_free(copy);
-		atomic64_inc(&ol_monitor_wmi_dropped);
-		pr_info_ratelimited("VIFMGMT drop=callback\n");
-		return;
-	}
+	/* Mirror Onyx's STA+monitor WMI bridge: this is raw monitor traffic,
+	 * therefore use rx.mon, not OL's generic Ethernet RX callback.  The
+	 * native callback consumes the private copy synchronously. */
+	mon->rx_mon(mon->osif_dev, copy, NULL);
 	atomic64_inc(&ol_monitor_wmi_delivered);
 	qdf_spin_unlock_bh(&pdev->peer_ref_mutex);
-	pr_info_ratelimited("VIFMGMT delivered vdev=%u mac=%u target=%u dp_pdev=%u freq=%u fc=%02x len=%u generation=%llu\n",
+	pr_info_ratelimited("VIFMGMT delivered route=native-mon vdev=%u mac=%u target=%u dp_pdev=%u freq=%u fc=%02x len=%u generation=%llu\n",
 		id, mac_id, event_target_pdev, OL_TXRX_PDEV_ID, frequency,
 		data[0], length, (unsigned long long)generation);
 	return;
