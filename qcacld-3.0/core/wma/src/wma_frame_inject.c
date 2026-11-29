@@ -190,6 +190,8 @@ struct wma_injection_debug_info {
 	bool valid;
 	bool is_group;
 	bool peer_exists;
+	bool mode0_monitor_vif;
+	bool foreign_peer_suppressed;
 	bool timed_out;
 	uint8_t vdev_id;
 	uint8_t vdev_type;
@@ -219,9 +221,9 @@ static struct wma_injection_debug_info
  * Hidden STA vdev for injection TX on monitor mode.
  *
  * The firmware's mgmt TX handler (FUN_b000fc10, _wlan_send_mgmt_to_host)
- * unconditionally rejects management frames on MONITOR vdevs: the internal
- * vdev-type switch only accepts AP(0), STA(1), IBSS(2), OCB(6) for the
- * normal peer-lookup → WAL-TX path.  MONITOR(3) is shunted to a
+ * unconditionally rejects management frames on MONITOR vdevs: the WMI
+ * vdev-type switch accepts AP(1), STA(2), IBSS(3), and OCB(6) for the
+ * normal peer-lookup → WAL-TX path.  MONITOR(4) is shunted to a
  * beacon-only fallback (FUN_b01baa34) that always returns 5 → DISCARD.
  *
  * Work around this by creating a lightweight STA vdev on the same channel
@@ -253,6 +255,16 @@ struct wma_injection_tx_vdev {
 };
 
 static struct wma_injection_tx_vdev g_inj_tx_vdev;
+
+/*
+ * Never register a foreign monitor TX destination in the helper STA peer/AST
+ * namespace in con_mode=0. The raw 802.11 addresses remain unchanged.
+ */
+static bool ol_monitor_mode0_skip_foreign_peer = true;
+module_param_named(ol_monitor_mode0_skip_foreign_peer,
+			   ol_monitor_mode0_skip_foreign_peer, bool, 0644);
+MODULE_PARM_DESC(ol_monitor_mode0_skip_foreign_peer,
+		 "Do not create foreign Addr1 peers on the mode-0 monitor TX helper");
 
 #define WMA_INJECTION_PEER_RSP_POLL_MS 5
 #define WMA_INJECTION_PEER_RSP_TIMEOUT_MS 500
@@ -1438,7 +1450,9 @@ wma_injection_debug_cache_update(uint32_t desc_id,
 				 uint8_t vdev_id,
 				 uint8_t vdev_type,
 				 bool is_group,
-				 bool peer_exists)
+				 bool peer_exists,
+				 bool mode0_monitor_vif,
+				 bool foreign_peer_suppressed)
 {
 	struct wma_injection_queue_ctx *ctx = &g_wma_injection_ctx;
 	struct wma_injection_debug_info *entry;
@@ -1462,6 +1476,8 @@ wma_injection_debug_cache_update(uint32_t desc_id,
 	entry->valid = false;
 	entry->is_group = is_group;
 	entry->peer_exists = peer_exists;
+	entry->mode0_monitor_vif = mode0_monitor_vif;
+	entry->foreign_peer_suppressed = foreign_peer_suppressed;
 	entry->timed_out = false;
 	entry->vdev_id = vdev_id;
 	entry->vdev_type = vdev_type;
@@ -2622,6 +2638,8 @@ QDF_STATUS wma_send_injection_frame_to_fw(tp_wma_handle wma_handle,
 	bool is_probe_req = false;
 	bool monitor_vdev = false;
 	bool source_monitor_vdev = false;
+	bool mode0_monitor_vif = false;
+	bool foreign_peer_suppressed = false;
 	bool helper_locked = false;
 	uint8_t tx_vdev_type;
 
@@ -2687,6 +2705,9 @@ QDF_STATUS wma_send_injection_frame_to_fw(tp_wma_handle wma_handle,
 
 	source_monitor_vdev =
 		(wma_handle->interfaces[vdev_id].type == WMI_VDEV_TYPE_MONITOR);
+	/* Mission/con_mode=0 is the only affected monitor-VIF personality. */
+	mode0_monitor_vif = source_monitor_vdev &&
+		(cds_get_conparam() == QDF_GLOBAL_MISSION_MODE);
 	monitor_vdev = source_monitor_vdev;
 	tx_vdev_type = wma_handle->interfaces[vdev_id].type;
 	if (source_monitor_vdev && !tx_chanfreq) {
@@ -2841,22 +2862,42 @@ QDF_STATUS wma_send_injection_frame_to_fw(tp_wma_handle wma_handle,
 		mgmt_params.vdev_id = g_inj_tx_vdev.vdev_id;
 		tx_vdev_type = WMI_VDEV_TYPE_STA;
 		if (fc_type == 0x00 && !is_group_da && req->frame_len >= 24) {
-			status = wma_injection_ensure_unicast_peer(
-				wma_handle, frame_data + 4);
-			if (QDF_IS_STATUS_ERROR(status)) {
-				qdf_mutex_release(
-					&g_wma_injection_ctx.helper_lock);
-				qdf_nbuf_free(wmi_buf);
-				return status;
+			if (mode0_monitor_vif &&
+			    ol_monitor_mode0_skip_foreign_peer) {
+				/*
+				 * Preserve the raw frame addresses, but do not place Addr1 in
+				 * the hidden STA helper's firmware peer/AST namespace.
+				 * This is deliberately limited to con_mode=0 monitor VIF TX.
+				 */
+				foreign_peer_suppressed = true;
+				wma_info("MONDIAG mode0-peer-gate desc=%u mon_vdev=%u helper_vdev=%u "
+					 "addr1=%pM action=skip_foreign_peer raw_addrs=preserved",
+					 mgmt_params.desc_id, vdev_id,
+					 g_inj_tx_vdev.vdev_id, frame_data + 4);
+			} else {
+				status = wma_injection_ensure_unicast_peer(
+					wma_handle, frame_data + 4);
+				if (QDF_IS_STATUS_ERROR(status)) {
+					qdf_mutex_release(
+						&g_wma_injection_ctx.helper_lock);
+					qdf_nbuf_free(wmi_buf);
+					return status;
+				}
+				peer_exists = true;
+				wma_info("MONDIAG directed-peer desc=%u mon_vdev=%u helper_vdev=%u "
+					 "addr1=%pM action=create_foreign_peer mode0=%u",
+					 mgmt_params.desc_id, vdev_id,
+					 g_inj_tx_vdev.vdev_id, frame_data + 4,
+					 mode0_monitor_vif ? 1 : 0);
 			}
-			peer_exists = true;
 		}
 	}
 
 	status = wma_injection_debug_cache_update(
 		mgmt_params.desc_id, req, fc_type, fc_subtype,
 		mgmt_params.chanfreq, mgmt_params.vdev_id, tx_vdev_type,
-		is_group_da, peer_exists);
+		is_group_da, peer_exists, mode0_monitor_vif,
+		foreign_peer_suppressed);
 	if (QDF_IS_STATUS_ERROR(status)) {
 		if (helper_locked)
 			qdf_mutex_release(&g_wma_injection_ctx.helper_lock);
@@ -2887,6 +2928,11 @@ QDF_STATUS wma_send_injection_frame_to_fw(tp_wma_handle wma_handle,
 	if (!QDF_IS_STATUS_ERROR(status)) {
 		wmi_tx_ok = true;
 		g_wma_injection_ctx.stats.command_submitted++;
+		wma_info("MONDIAG wmi-tx-submit desc=%u vdev=%u freq=%u tx_type=%u service=%u monitor=%u mode0=%u foreign_peer=%u skipped=%u",
+			 mgmt_params.desc_id, mgmt_params.vdev_id, mgmt_params.chanfreq,
+			 mgmt_params.tx_type, wmi_mgmt_service ? 1 : 0,
+			 monitor_vdev ? 1 : 0, mode0_monitor_vif ? 1 : 0,
+			 peer_exists ? 1 : 0, foreign_peer_suppressed ? 1 : 0);
 	} else {
 		qdf_spin_lock_bh(&g_wma_injection_ctx.cache_lock);
 		{
@@ -2990,6 +3036,10 @@ QDF_STATUS wma_handle_injection_fw_response(tp_wma_handle wma_handle,
 	qdf_nbuf_t tx_buf = NULL;
 	const char *status_str;
 	bool have_entry = false;
+	bool mode0_monitor_vif = false;
+	bool foreign_peer_suppressed = false;
+	bool peer_exists = false;
+	uint8_t tx_vdev_id = 0xff;
 
 	if (!wma_handle) {
 		wma_err("Invalid WMA handle");
@@ -3027,6 +3077,10 @@ QDF_STATUS wma_handle_injection_fw_response(tp_wma_handle wma_handle,
 		dbg_entry->tx_buf = NULL;
 		dbg_entry->valid = false;
 		have_entry = true;
+		mode0_monitor_vif = dbg_entry->mode0_monitor_vif;
+		foreign_peer_suppressed = dbg_entry->foreign_peer_suppressed;
+		peer_exists = dbg_entry->peer_exists;
+		tx_vdev_id = dbg_entry->vdev_id;
 		if (tx_buf)
 			qdf_atomic_dec(&g_wma_injection_ctx.inflight_count);
 	}
@@ -3056,6 +3110,12 @@ QDF_STATUS wma_handle_injection_fw_response(tp_wma_handle wma_handle,
 		wma_injection_unmap_tx_buf(tx_buf);
 		qdf_nbuf_free(tx_buf);
 	}
+
+	wma_info("MONDIAG wmi-tx-complete desc=%u status=%s(%u) tracked=%u buffer=%u inflight=%d vdev=%u mode0=%u foreign_peer=%u skipped=%u",
+		desc_id, status_str, status, have_entry ? 1 : 0, tx_buf ? 1 : 0,
+		qdf_atomic_read(&g_wma_injection_ctx.inflight_count), tx_vdev_id,
+		mode0_monitor_vif ? 1 : 0, peer_exists ? 1 : 0,
+		foreign_peer_suppressed ? 1 : 0);
 
 	if (!have_entry) {
 		if (ctx->stats.fw_errors <= 10)
