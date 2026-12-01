@@ -4613,6 +4613,10 @@ QDF_STATUS wma_mon_mlme_vdev_up_send(struct vdev_mlme_obj *vdev_mlme,
 	vdev_id = wlan_vdev_get_id(vdev_mlme->vdev);
 	iface = &wma->interfaces[vdev_id];
 	vdev_mlme->proto.sta.assoc_id = 0;
+	wma_info("SAPMONDIAG monitor-up-send vdev=%u state=%u des_freq=%u",
+		 vdev_id, wlan_vdev_mlme_get_state(vdev_mlme->vdev),
+		 vdev_mlme->vdev->vdev_mlme.des_chan ?
+		 vdev_mlme->vdev->vdev_mlme.des_chan->ch_freq : 0);
 
 	status = vdev_mgr_up_send(vdev_mlme);
 	if (QDF_IS_STATUS_ERROR(status))
@@ -4632,6 +4636,10 @@ QDF_STATUS wma_mon_mlme_vdev_stop_send(struct vdev_mlme_obj *vdev_mlme,
 		return QDF_STATUS_E_INVAL;
 
 	vdev_id = wlan_vdev_get_id(vdev_mlme->vdev);
+	wma_info("SAPMONDIAG monitor-stop-send vdev=%u state=%u des_freq=%u",
+		 vdev_id, wlan_vdev_mlme_get_state(vdev_mlme->vdev),
+		 vdev_mlme->vdev->vdev_mlme.des_chan ?
+		 vdev_mlme->vdev->vdev_mlme.des_chan->ch_freq : 0);
 
 	status = wma_send_vdev_stop_to_fw(wma, vdev_id);
 
@@ -4658,6 +4666,10 @@ QDF_STATUS wma_mon_mlme_vdev_down_send(struct vdev_mlme_obj *vdev_mlme,
 		return QDF_STATUS_E_INVAL;
 
 	vdev_id = wlan_vdev_get_id(vdev_mlme->vdev);
+	wma_info("SAPMONDIAG monitor-down-send vdev=%u state=%u des_freq=%u",
+		 vdev_id, wlan_vdev_mlme_get_state(vdev_mlme->vdev),
+		 vdev_mlme->vdev->vdev_mlme.des_chan ?
+		 vdev_mlme->vdev->vdev_mlme.des_chan->ch_freq : 0);
 
 	status = wma_send_vdev_down_to_fw(wma, vdev_id);
 

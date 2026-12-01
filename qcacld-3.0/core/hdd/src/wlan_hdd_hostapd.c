@@ -5813,6 +5813,7 @@ int wlan_hdd_cfg80211_start_bss(struct hdd_adapter *adapter,
 	enum reg_phymode reg_phy_mode, updated_phy_mode;
 	struct sap_context *sap_ctx;
 	struct wlan_objmgr_vdev *vdev;
+	struct hdd_adapter *mon_adapter;
 	uint32_t user_config_freq = 0;
 
 	hdd_enter();
@@ -5865,6 +5866,42 @@ int wlan_hdd_cfg80211_start_bss(struct hdd_adapter *adapter,
 		hdd_err("Invalid channel");
 		ret = -EINVAL;
 		goto free;
+	}
+
+	/*
+	 * Opt-in con_mode=0 isolation test.  This covers the reverse ordering
+	 * from monitor-channel setup: wlan0mon was already UP on the channel and
+	 * hostapd is now starting a SAP/GO BSS there.  Quiesce only the firmware
+	 * monitor VDEV; retain the monitor adapter/netdev for the test.
+	 */
+	if (hdd_mode0_sap_monitor_quiesce_enabled()) {
+		mon_adapter = hdd_get_adapter(hdd_ctx, QDF_MONITOR_MODE);
+		if (!mon_adapter) {
+			hdd_info("SAPMONDIAG sap-start no-monitor sap_vdev=%u freq=%u",
+				 adapter->vdev_id, config->chan_freq);
+		} else if (!test_bit(DEVICE_IFACE_OPENED,
+					 &mon_adapter->event_flags)) {
+			hdd_info("SAPMONDIAG sap-start monitor-closed mon_vdev=%u "
+				 "sap_freq=%u", mon_adapter->vdev_id,
+				 config->chan_freq);
+		} else if (mon_adapter->mon_chan_freq != config->chan_freq) {
+			hdd_info("SAPMONDIAG sap-start monitor-frequency-mismatch "
+				 "mon_vdev=%u mon_freq=%u sap_freq=%u",
+				 mon_adapter->vdev_id, mon_adapter->mon_chan_freq,
+				 config->chan_freq);
+		} else {
+			hdd_info("SAPMONDIAG sap-start-quiesce mon_vdev=%u sap_vdev=%u "
+				 "freq=%u", mon_adapter->vdev_id, adapter->vdev_id,
+				 config->chan_freq);
+			ret = hdd_mode0_quiesce_monitor_vdev(mon_adapter,
+							      config->chan_freq,
+							      "sap-start-request");
+			if (ret) {
+				hdd_err("SAPMONDIAG sap-start-quiesce failed mon_vdev=%u "
+					"ret=%d", mon_adapter->vdev_id, ret);
+				goto free;
+			}
+		}
 	}
 
 	user_config_freq = config->chan_freq;

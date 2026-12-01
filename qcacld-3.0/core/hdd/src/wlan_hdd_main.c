@@ -79,6 +79,7 @@
 #include <linux/inetdevice.h>
 #include <net/addrconf.h>
 #include "wlan_hdd_cfg80211.h"
+#include "ol_monitor_mgmt.h"
 #include "wlan_hdd_ext_scan.h"
 #include "wlan_hdd_p2p.h"
 #include <linux/rtnetlink.h>
@@ -316,6 +317,16 @@ EXPORT_SYMBOL(country_code);
 static int enable_11d = -1;
 static int enable_dfs_chan_scan = -1;
 static bool is_mode_change_psoc_idle_shutdown;
+
+/*
+ * Opt-in only.  This is an isolation experiment for legacy-OL con_mode=0:
+ * retain wlan0mon as a Linux netdev while preventing an UP monitor firmware
+ * VDEV from coexisting with a same-channel SAP/GO VDEV.
+ */
+static bool ol_monitor_mode0_sap_quiesce;
+
+#define HDD_MODE0_SAP_MON_QUIESCE_POLL_MS 10
+#define HDD_MODE0_SAP_MON_QUIESCE_TIMEOUT_MS 300
 
 #define WLAN_NLINK_CESIUM 30
 
@@ -8953,6 +8964,159 @@ bool hdd_is_interface_up(struct hdd_adapter *adapter)
 }
 
 #ifdef FEATURE_MONITOR_MODE_SUPPORT
+bool hdd_mode0_sap_monitor_quiesce_enabled(void)
+{
+	return ol_monitor_mode0_sap_quiesce &&
+		cds_get_conparam() == QDF_GLOBAL_MISSION_MODE;
+}
+
+bool hdd_mode0_sap_active_on_freq(struct hdd_context *hdd_ctx,
+				  qdf_freq_t freq)
+{
+	struct hdd_adapter *adapter, *next_adapter = NULL;
+	bool active = false;
+
+	if (!hdd_ctx || !freq)
+		return false;
+
+	hdd_for_each_adapter_dev_held_safe(
+		hdd_ctx, adapter, next_adapter,
+		NET_DEV_HOLD_GET_OPERATING_CHAN_FREQ) {
+		if ((adapter->device_mode == QDF_SAP_MODE ||
+		     adapter->device_mode == QDF_P2P_GO_MODE) &&
+		    test_bit(SOFTAP_BSS_STARTED, &adapter->event_flags) &&
+		    hdd_get_adapter_home_channel(adapter) == freq) {
+			hdd_info("SAPMONDIAG sap-active vdev=%u mode=%u freq=%u",
+				 adapter->vdev_id, adapter->device_mode, freq);
+			active = true;
+			hdd_adapter_dev_put_debug(
+				adapter, NET_DEV_HOLD_GET_OPERATING_CHAN_FREQ);
+			if (next_adapter)
+				hdd_adapter_dev_put_debug(
+					next_adapter,
+					NET_DEV_HOLD_GET_OPERATING_CHAN_FREQ);
+			break;
+		}
+		hdd_adapter_dev_put_debug(adapter,
+					 NET_DEV_HOLD_GET_OPERATING_CHAN_FREQ);
+	}
+
+	return active;
+}
+
+int hdd_mode0_quiesce_monitor_vdev(struct hdd_adapter *adapter,
+				   qdf_freq_t target_freq,
+				   const char *reason)
+{
+	struct hdd_context *hdd_ctx;
+	struct wlan_objmgr_vdev *vdev;
+	uint8_t state;
+	QDF_STATUS status;
+	uint32_t waited = 0;
+	void *soc;
+
+	if (!adapter || adapter->device_mode != QDF_MONITOR_MODE)
+		return -EINVAL;
+
+	if (!hdd_mode0_sap_monitor_quiesce_enabled())
+		return 0;
+
+	hdd_ctx = WLAN_HDD_GET_CTX(adapter);
+	if (!hdd_ctx)
+		return -EINVAL;
+
+	vdev = hdd_objmgr_get_vdev_by_user(adapter, WLAN_OSIF_ID);
+	if (!vdev)
+		return -EINVAL;
+
+	state = wlan_vdev_mlme_get_state(vdev);
+	hdd_info("SAPMONDIAG quiesce-check origin=%s con=%u mon_vdev=%u "
+		 "target_freq=%u cached_freq=%u opened=%u state=%u",
+		 reason ?: "unknown", cds_get_conparam(), adapter->vdev_id,
+		 target_freq, adapter->mon_chan_freq,
+		 test_bit(DEVICE_IFACE_OPENED, &adapter->event_flags) ? 1 : 0,
+		 state);
+
+	/*
+	 * This only disables the optional host WMI-management mirror. It is
+	 * intentionally paired with the real MLME DOWN/STOP transition below;
+	 * ol_monitor_mgmt_set_channel() is not itself a firmware control command.
+	 */
+	soc = cds_get_context(QDF_MODULE_ID_SOC);
+	ol_monitor_mgmt_set_channel(soc, adapter->vdev_id, 0);
+
+	if (state == WLAN_VDEV_S_INIT) {
+		hdd_info("SAPMONDIAG quiesce-already-init mon_vdev=%u",
+			 adapter->vdev_id);
+		status = hdd_frame_inject_enable(adapter);
+		if (QDF_IS_STATUS_ERROR(status))
+			hdd_err("SAPMONDIAG injection-enable failed vdev=%u status=%d",
+				adapter->vdev_id, status);
+		hdd_objmgr_put_vdev_by_user(vdev, WLAN_OSIF_ID);
+		return 0;
+	}
+
+	if (state != WLAN_VDEV_S_UP) {
+		hdd_err("SAPMONDIAG quiesce-refuse mon_vdev=%u state=%u target=%u",
+			adapter->vdev_id, state, target_freq);
+		hdd_objmgr_put_vdev_by_user(vdev, WLAN_OSIF_ID);
+		return -EBUSY;
+	}
+
+	if (wma_injection_helper_active_for_monitor(adapter->vdev_id)) {
+		hdd_err("SAPMONDIAG quiesce-refuse mon_vdev=%u helper=active "
+			"action=reload-before-isolation-test", adapter->vdev_id);
+		hdd_objmgr_put_vdev_by_user(vdev, WLAN_OSIF_ID);
+		return -EBUSY;
+	}
+	hdd_info("SAPMONDIAG quiesce-helper-check mon_vdev=%u helper=absent",
+		 adapter->vdev_id);
+
+	/*
+	 * Use the regular monitor MLME state machine.  It calls the monitor
+	 * stop callback, submits WMI_VDEV_STOP, and processes the matching stop
+	 * response before reaching INIT.  Do not send a raw WMI stop from HDD.
+	 */
+	status = wlan_vdev_mlme_sm_deliver_evt(vdev, WLAN_VDEV_SM_EV_DOWN,
+					      0, NULL);
+	if (QDF_IS_STATUS_ERROR(status)) {
+		hdd_err("SAPMONDIAG quiesce-down-send failed mon_vdev=%u status=%d",
+			adapter->vdev_id, status);
+		hdd_objmgr_put_vdev_by_user(vdev, WLAN_OSIF_ID);
+		return qdf_status_to_os_return(status);
+	}
+
+	while (waited < HDD_MODE0_SAP_MON_QUIESCE_TIMEOUT_MS) {
+		state = wlan_vdev_mlme_get_state(vdev);
+		if (state == WLAN_VDEV_S_INIT)
+			break;
+		qdf_sleep(HDD_MODE0_SAP_MON_QUIESCE_POLL_MS);
+		waited += HDD_MODE0_SAP_MON_QUIESCE_POLL_MS;
+	}
+
+	state = wlan_vdev_mlme_get_state(vdev);
+	if (state != WLAN_VDEV_S_INIT) {
+		hdd_err("SAPMONDIAG quiesce-timeout mon_vdev=%u state=%u waited=%u",
+			adapter->vdev_id, state, waited);
+		hdd_objmgr_put_vdev_by_user(vdev, WLAN_OSIF_ID);
+		return -ETIMEDOUT;
+	}
+
+	/* Keep the Linux monitor netdev/injection context alive for observation. */
+	status = hdd_frame_inject_enable(adapter);
+	if (QDF_IS_STATUS_ERROR(status))
+		hdd_err("SAPMONDIAG injection-enable failed vdev=%u status=%d",
+			adapter->vdev_id, status);
+
+	hdd_info("SAPMONDIAG quiesce-complete origin=%s mon_vdev=%u "
+		 "target_freq=%u waited=%u cached_freq=%u",
+		 reason ?: "unknown", adapter->vdev_id, target_freq, waited,
+		 adapter->mon_chan_freq);
+	hdd_objmgr_put_vdev_by_user(vdev, WLAN_OSIF_ID);
+
+	return 0;
+}
+
 int wlan_hdd_set_mon_chan(struct hdd_adapter *adapter, qdf_freq_t freq,
 			  uint32_t bandwidth)
 {
@@ -9031,6 +9195,25 @@ int wlan_hdd_set_mon_chan(struct hdd_adapter *adapter, qdf_freq_t freq,
 		hdd_err("Invalid capture channel or bandwidth for a country");
 		return -EINVAL;
 	}
+
+	/* Keep the WEXT/sysfs monitor-channel path equivalent to cfg80211. */
+	if (hdd_mode0_sap_monitor_quiesce_enabled() &&
+	    hdd_mode0_sap_active_on_freq(hdd_ctx, freq)) {
+		hdd_info("SAPMONDIAG monitor-set-quiesce origin=legacy vdev=%u "
+			 "req_freq=%u width=%u", adapter->vdev_id, freq, bandwidth);
+		ret = hdd_mode0_quiesce_monitor_vdev(adapter, freq,
+						     "legacy-monitor-channel-request");
+		if (ret)
+			return ret;
+		adapter->mon_chan_freq = freq;
+		adapter->mon_bandwidth = bandwidth;
+		hdd_info("SAPMONDIAG monitor-set-quiesced origin=legacy vdev=%u "
+			 "cache_freq=%u cache_width=%u "
+			 "action=skip_hwmode_roam_vdev_up", adapter->vdev_id,
+			 adapter->mon_chan_freq, adapter->mon_bandwidth);
+		return 0;
+	}
+
 	if (wlan_hdd_change_hw_mode_for_given_chnl(adapter, freq,
 						   POLICY_MGR_UPDATE_REASON_SET_OPER_CHAN)) {
 		hdd_err("Failed to change hw mode");
@@ -20946,6 +21129,11 @@ module_param_cb(con_mode_epping, &con_mode_epping_ops,
 
 module_param_cb(fwpath, &fwpath_ops, &fwpath,
 		S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH);
+
+module_param_named(ol_monitor_mode0_sap_quiesce,
+			   ol_monitor_mode0_sap_quiesce, bool, 0644);
+MODULE_PARM_DESC(ol_monitor_mode0_sap_quiesce,
+	"opt-in con_mode=0 test: quiesce monitor FW VDEV for same-channel SAP/GO");
 
 module_param(enable_dfs_chan_scan, int, S_IRUSR | S_IRGRP | S_IROTH);
 

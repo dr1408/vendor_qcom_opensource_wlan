@@ -23587,6 +23587,38 @@ static int __wlan_hdd_cfg80211_set_mon_ch(struct wiphy *wiphy,
 		return -EBUSY;
 	}
 
+	/*
+	 * Opt-in isolation experiment for legacy-OL con_mode=0.  If a SAP/GO
+	 * already owns the requested RF channel, retain wlan0mon as an open Linux
+	 * monitor interface but do not run its HW-mode/channel/VDEV_UP sequence.
+	 * The monitor MLME VDEV is instead brought (or kept) DOWN by the regular
+	 * state machine, so the external sniffer can distinguish firmware monitor
+	 * coexistence from merely having the monitor netdev allocated.
+	 */
+	if (hdd_mode0_sap_monitor_quiesce_enabled() &&
+	    hdd_mode0_sap_active_on_freq(hdd_ctx,
+					chandef->chan->center_freq)) {
+		hdd_info("SAPMONDIAG monitor-set-quiesce vdev=%u req_freq=%u width=%u",
+			 adapter->vdev_id, chandef->chan->center_freq, ch_width);
+		ret = hdd_mode0_quiesce_monitor_vdev(adapter,
+						 chandef->chan->center_freq,
+						 "monitor-channel-request");
+		if (ret) {
+			hdd_err("SAPMONDIAG monitor-set-quiesce failed vdev=%u ret=%d",
+				adapter->vdev_id, ret);
+			return ret;
+		}
+
+		/* Cache the requested channel for diagnosis only; FW VDEV is INIT. */
+		adapter->mon_chan_freq = chandef->chan->center_freq;
+		adapter->mon_bandwidth = ch_width;
+		hdd_info("SAPMONDIAG monitor-set-quiesced vdev=%u cache_freq=%u "
+			 "cache_width=%u action=skip_hwmode_roam_vdev_up",
+			 adapter->vdev_id, adapter->mon_chan_freq,
+			 adapter->mon_bandwidth);
+		return 0;
+	}
+
 	/* Stop capture across retune/failure; stale scan events must not leak. */
 	ol_monitor_mgmt_set_channel(cds_get_context(QDF_MODULE_ID_SOC),
 				    adapter->vdev_id, 0);

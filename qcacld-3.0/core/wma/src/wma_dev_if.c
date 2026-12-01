@@ -2521,6 +2521,9 @@ wma_handle_vdev_stop_rsp(tp_wma_handle wma,
 	struct wma_txrx_node *iface;
 
 	iface = &wma->interfaces[resp_event->vdev_id];
+	if (iface->type == WMI_VDEV_TYPE_MONITOR)
+		wma_info("SAPMONDIAG monitor-stop-rsp vdev=%u",
+			 resp_event->vdev_id);
 	return wlan_vdev_mlme_sm_deliver_evt(iface->vdev,
 					     WLAN_VDEV_SM_EV_STOP_RESP,
 					     sizeof(*resp_event), resp_event);

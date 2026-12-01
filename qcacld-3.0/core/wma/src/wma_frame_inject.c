@@ -256,6 +256,18 @@ struct wma_injection_tx_vdev {
 
 static struct wma_injection_tx_vdev g_inj_tx_vdev;
 
+bool wma_injection_helper_active_for_monitor(uint8_t mon_vdev_id)
+{
+	/*
+	 * Read-only safety guard for the SAP/monitor isolation test. Normal full
+	 * monitor teardown requires helper cleanup first; this test deliberately
+	 * refuses to stop an active monitor VDEV instead of permanently disabling
+	 * injection through that cleanup path.
+	 */
+	return g_inj_tx_vdev.created &&
+		g_inj_tx_vdev.monitor_vdev_id == mon_vdev_id;
+}
+
 /*
  * Never register a foreign monitor TX destination in the helper STA peer/AST
  * namespace in con_mode=0. The raw 802.11 addresses remain unchanged.

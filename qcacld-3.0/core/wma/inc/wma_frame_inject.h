@@ -168,6 +168,16 @@ bool wma_injection_peer_delete_response(uint8_t vdev_id,
 					const uint8_t *peer_addr);
 
 /**
+ * wma_injection_helper_active_for_monitor() - Query helper ownership
+ * @mon_vdev_id: monitor vdev associated with the possible helper
+ *
+ * Return: true if a hidden injection helper currently belongs to @mon_vdev_id.
+ *
+ * This is diagnostic/safety state only.  It does not alter helper lifetime.
+ */
+bool wma_injection_helper_active_for_monitor(uint8_t mon_vdev_id);
+
+/**
  * wma_injection_pre_stop_cleanup() - Destroy injection helper vdev before
  *                                     monitor mode stop
  * @wma_handle: WMA handle
@@ -410,6 +420,12 @@ wma_injection_peer_delete_response(uint8_t vdev_id,
 
 static inline void wma_injection_pre_stop_cleanup(tp_wma_handle wma_handle)
 {
+}
+
+static inline bool
+wma_injection_helper_active_for_monitor(uint8_t mon_vdev_id)
+{
+	return false;
 }
 
 static inline QDF_STATUS

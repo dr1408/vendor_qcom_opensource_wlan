@@ -4617,10 +4617,61 @@ static inline void hdd_driver_mem_cleanup(void)
  */
 int wlan_hdd_set_mon_chan(struct hdd_adapter *adapter, qdf_freq_t freq,
 			  uint32_t bandwidth);
+
+/**
+ * hdd_mode0_sap_monitor_quiesce_enabled() - Test-only SAP/monitor gate state
+ *
+ * Return: true when the con_mode=0 SAP/monitor VDEV isolation test is enabled.
+ */
+bool hdd_mode0_sap_monitor_quiesce_enabled(void);
+
+/**
+ * hdd_mode0_sap_active_on_freq() - Check whether a started SAP/GO owns freq
+ * @hdd_ctx: HDD context
+ * @freq: frequency in MHz
+ *
+ * Return: true when a started SAP or P2P GO owns @freq.
+ */
+bool hdd_mode0_sap_active_on_freq(struct hdd_context *hdd_ctx,
+				  qdf_freq_t freq);
+
+/**
+ * hdd_mode0_quiesce_monitor_vdev() - Stop an UP monitor FW VDEV for test
+ * @adapter: monitor adapter that remains allocated and netdev-open
+ * @target_freq: SAP frequency that requires monitor quiescence
+ * @reason: short diagnostic origin string
+ *
+ * This is deliberately limited to the opt-in con_mode=0 isolation test.  It
+ * drives the regular monitor MLME DOWN/STOP state machine; it never destroys
+ * the monitor adapter or its Linux netdev.
+ *
+ * Return: 0 if the VDEV is already quiesced or reaches INIT, negative errno.
+ */
+int hdd_mode0_quiesce_monitor_vdev(struct hdd_adapter *adapter,
+				   qdf_freq_t target_freq,
+				   const char *reason);
 #else
 static inline
 int wlan_hdd_set_mon_chan(struct hdd_adapter *adapter, qdf_freq_t freq,
 			  uint32_t bandwidth)
+{
+	return 0;
+}
+
+static inline bool hdd_mode0_sap_monitor_quiesce_enabled(void)
+{
+	return false;
+}
+
+static inline bool
+hdd_mode0_sap_active_on_freq(struct hdd_context *hdd_ctx, qdf_freq_t freq)
+{
+	return false;
+}
+
+static inline int
+hdd_mode0_quiesce_monitor_vdev(struct hdd_adapter *adapter,
+				qdf_freq_t target_freq, const char *reason)
 {
 	return 0;
 }
