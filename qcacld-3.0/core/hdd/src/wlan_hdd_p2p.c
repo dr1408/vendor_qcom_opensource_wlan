@@ -702,8 +702,12 @@ struct wireless_dev *__wlan_hdd_add_virtual_intf(struct wiphy *wiphy,
 	if (ret)
 		return ERR_PTR(ret);
 
-	if (policy_mgr_is_sta_mon_concurrency(hdd_ctx->psoc))
-		return ERR_PTR(-EINVAL);
+	/*
+	 * A normal STA + monitor pair must not reject creation of an extra VIF.
+	 * hdd_open_adapter(), policy manager and firmware own the final vdev
+	 * admission decision. wlan_hdd_is_mon_concurrency() below remains the
+	 * separate packet-capture monitor ownership gate.
+	 */
 
 	if (wlan_hdd_is_mon_concurrency())
 		return ERR_PTR(-EINVAL);

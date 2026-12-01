@@ -5821,8 +5821,11 @@ int wlan_hdd_cfg80211_start_bss(struct hdd_adapter *adapter,
 	if (ret != 0)
 		return ret;
 
-	if (policy_mgr_is_sta_mon_concurrency(hdd_ctx->psoc))
-		return -EINVAL;
+	/*
+	 * Do not reject SAP solely because STA + monitor is present.  Let the
+	 * normal policy-manager and firmware vdev-start path make the final
+	 * admission decision for this hardware.
+	 */
 
 	vdev = hdd_objmgr_get_vdev_by_user(adapter, WLAN_HDD_ID_OBJ_MGR);
 	if (!vdev)
