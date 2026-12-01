@@ -565,6 +565,59 @@ static uint32_t wma_injection_vdev_inflight(uint8_t vdev_id)
 }
 
 /*
+ * A same-channel SAP can own the radio while the mode-0 monitor firmware
+ * vdev deliberately remains in INIT. In that state the monitor vdev has no
+ * desired channel, but the isolated injection helper still needs the actual
+ * operating frequency for VDEV_START. Derive it only from a live AP vdev;
+ * never reuse the AP vdev itself for raw monitor traffic.
+ */
+static uint16_t
+wma_injection_get_active_ap_freq(tp_wma_handle wma, uint8_t *ap_vdev_id)
+{
+	struct wlan_channel *des_chan;
+	uint16_t selected_freq = 0;
+	uint8_t selected_vdev = WLAN_UMAC_VDEV_ID_MAX;
+	uint8_t i;
+
+	if (!wma)
+		return 0;
+
+	for (i = 0; i < wma->max_bssid; i++) {
+		if (wma->interfaces[i].type != WMI_VDEV_TYPE_AP ||
+		    !wma->interfaces[i].vdev ||
+		    !wma->interfaces[i].vdev_active)
+			continue;
+
+		des_chan = wma->interfaces[i].vdev->vdev_mlme.des_chan;
+		wma_info("SAPMONDIAG tx-freq-candidate ap_vdev=%u active=1 des_freq=%u",
+			 i, des_chan ? des_chan->ch_freq : 0);
+		if (!des_chan || !des_chan->ch_freq)
+			continue;
+
+		if (selected_freq && selected_freq != des_chan->ch_freq) {
+			wma_err("SAPMONDIAG tx-freq-reject reason=multiple-ap-frequencies first_vdev=%u first_freq=%u other_vdev=%u other_freq=%u",
+				selected_vdev, selected_freq, i,
+				des_chan->ch_freq);
+			return 0;
+		}
+
+		selected_freq = des_chan->ch_freq;
+		selected_vdev = i;
+	}
+
+	if (selected_freq) {
+		if (ap_vdev_id)
+			*ap_vdev_id = selected_vdev;
+		wma_info("SAPMONDIAG tx-freq-selected ap_vdev=%u freq=%u action=helper-channel-only",
+			 selected_vdev, selected_freq);
+	} else {
+		wma_warn("SAPMONDIAG tx-freq-unavailable reason=no-active-ap-channel");
+	}
+
+	return selected_freq;
+}
+
+/*
  * Resolve a unicast destination only through an existing, connected peer on a
  * real vdev.  The object-manager reference makes peer/vdev inspection safe;
  * the CDP check confirms that the corresponding datapath/firmware peer still
@@ -827,19 +880,29 @@ restart_failed:
 
 		if (fw_max_vid >= (int)wma->max_bssid)
 			fw_max_vid = (int)wma->max_bssid - 1;
+		wma_info("SAPMONDIAG helper-slot-scan mon_vdev=%u max_bssid=%u fw_max_vid=%d",
+			 mon_vdev_id, wma->max_bssid, fw_max_vid);
 		for (i = fw_max_vid; i >= 0; i--) {
+			wma_info("SAPMONDIAG helper-slot-candidate vid=%d type=%u object=%u active=%u monitor=%u",
+				 i, wma->interfaces[i].type,
+				 wma->interfaces[i].vdev ? 1 : 0,
+				 wma->interfaces[i].vdev_active ? 1 : 0,
+				 (uint8_t)i == mon_vdev_id ? 1 : 0);
 			if ((uint8_t)i == mon_vdev_id)
 				continue;
 			if (!wma->interfaces[i].vdev &&
 			    !wma->interfaces[i].vdev_active) {
 				vid = (uint8_t)i;
 				found = true;
+				wma_info("SAPMONDIAG helper-slot-selected vid=%u mon_vdev=%u",
+					 vid, mon_vdev_id);
 				break;
 			}
 		}
 	}
 	if (!found) {
-		wma_err("Injection: no unused vdev slot for TX helper");
+		wma_err("SAPMONDIAG helper-slot-failed mon_vdev=%u reason=no-unused-safe-slot",
+			mon_vdev_id);
 		return QDF_STATUS_E_RESOURCES;
 	}
 
@@ -2653,6 +2716,7 @@ QDF_STATUS wma_send_injection_frame_to_fw(tp_wma_handle wma_handle,
 	bool mode0_monitor_vif = false;
 	bool foreign_peer_suppressed = false;
 	bool helper_locked = false;
+	uint8_t sap_vdev_id = WLAN_UMAC_VDEV_ID_MAX;
 	uint8_t tx_vdev_type;
 
 	if (!wma_handle || !req || !req->frame_data) {
@@ -2723,9 +2787,16 @@ QDF_STATUS wma_send_injection_frame_to_fw(tp_wma_handle wma_handle,
 	monitor_vdev = source_monitor_vdev;
 	tx_vdev_type = wma_handle->interfaces[vdev_id].type;
 	if (source_monitor_vdev && !tx_chanfreq) {
-		wma_err("Injection monitor vdev %u has zero channel frequency; dropping frame",
-			vdev_id);
-		return QDF_STATUS_E_INVAL;
+		if (mode0_monitor_vif)
+			tx_chanfreq = wma_injection_get_active_ap_freq(
+				wma_handle, &sap_vdev_id);
+		if (!tx_chanfreq) {
+			wma_err("SAPMONDIAG tx-freq-failed mon_vdev=%u mode0=%u reason=zero-monitor-and-no-unambiguous-ap-channel",
+				vdev_id, mode0_monitor_vif ? 1 : 0);
+			return QDF_STATUS_E_INVAL;
+		}
+		wma_info("SAPMONDIAG tx-freq-fallback mon_vdev=%u state=init sap_vdev=%u freq=%u action=create-isolated-helper",
+			 vdev_id, sap_vdev_id, tx_chanfreq);
 	}
 
 	/*
@@ -2865,14 +2936,18 @@ QDF_STATUS wma_send_injection_frame_to_fw(tp_wma_handle wma_handle,
 		status = wma_injection_ensure_tx_vdev(wma_handle,
 						     vdev_id, tx_chanfreq);
 		if (QDF_IS_STATUS_ERROR(status)) {
-			wma_err("Failed to create injection TX helper vdev: %d",
-				status);
+			wma_err("SAPMONDIAG helper-ensure-failed mon_vdev=%u sap_vdev=%u freq=%u status=%d",
+				vdev_id, sap_vdev_id, tx_chanfreq, status);
 			qdf_mutex_release(&g_wma_injection_ctx.helper_lock);
 			qdf_nbuf_free(wmi_buf);
 			return status;
 		}
 		mgmt_params.vdev_id = g_inj_tx_vdev.vdev_id;
 		tx_vdev_type = WMI_VDEV_TYPE_STA;
+		wma_info("SAPMONDIAG helper-ready mon_vdev=%u helper_vdev=%u sap_vdev=%u freq=%u frame_type=0x%02x subtype=0x%02x group=%u",
+			 vdev_id, g_inj_tx_vdev.vdev_id, sap_vdev_id,
+			 tx_chanfreq, fc_type, fc_subtype,
+			 is_group_da ? 1 : 0);
 		if (fc_type == 0x00 && !is_group_da && req->frame_len >= 24) {
 			if (mode0_monitor_vif &&
 			    ol_monitor_mode0_skip_foreign_peer) {
