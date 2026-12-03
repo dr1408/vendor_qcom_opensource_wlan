@@ -23588,12 +23588,11 @@ static int __wlan_hdd_cfg80211_set_mon_ch(struct wiphy *wiphy,
 	}
 
 	/*
-	 * Opt-in isolation experiment for legacy-OL con_mode=0.  If a SAP/GO
+	 * In legacy-OL con_mode=0, if a SAP/GO
 	 * already owns the requested RF channel, retain wlan0mon as an open Linux
 	 * monitor interface but do not run its HW-mode/channel/VDEV_UP sequence.
 	 * The monitor MLME VDEV is instead brought (or kept) DOWN by the regular
-	 * state machine, so the external sniffer can distinguish firmware monitor
-	 * coexistence from merely having the monitor netdev allocated.
+	 * state machine. The monitor netdev remains available for TX injection.
 	 */
 	if (hdd_mode0_sap_monitor_quiesce_enabled() &&
 	    hdd_mode0_sap_active_on_freq(hdd_ctx,
@@ -23609,7 +23608,7 @@ static int __wlan_hdd_cfg80211_set_mon_ch(struct wiphy *wiphy,
 			return ret;
 		}
 
-		/* Cache the requested channel for diagnosis only; FW VDEV is INIT. */
+		/* Cache the TX channel while the monitor FW VDEV remains INIT. */
 		adapter->mon_chan_freq = chandef->chan->center_freq;
 		adapter->mon_bandwidth = ch_width;
 		hdd_info("SAPMONDIAG monitor-set-quiesced vdev=%u cache_freq=%u "

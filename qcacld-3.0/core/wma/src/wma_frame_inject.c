@@ -259,24 +259,14 @@ static struct wma_injection_tx_vdev g_inj_tx_vdev;
 bool wma_injection_helper_active_for_monitor(uint8_t mon_vdev_id)
 {
 	/*
-	 * Read-only safety guard for the SAP/monitor isolation test. Normal full
-	 * monitor teardown requires helper cleanup first; this test deliberately
-	 * refuses to stop an active monitor VDEV instead of permanently disabling
-	 * injection through that cleanup path.
+	 * Full monitor teardown requires helper cleanup first. Refuse to stop an
+	 * active monitor VDEV while its TX helper still owns the session.
 	 */
 	return g_inj_tx_vdev.created &&
 		g_inj_tx_vdev.monitor_vdev_id == mon_vdev_id;
 }
 
-/*
- * Never register a foreign monitor TX destination in the helper STA peer/AST
- * namespace in con_mode=0. The raw 802.11 addresses remain unchanged.
- */
-static bool ol_monitor_mode0_skip_foreign_peer = true;
-module_param_named(ol_monitor_mode0_skip_foreign_peer,
-			   ol_monitor_mode0_skip_foreign_peer, bool, 0644);
-MODULE_PARM_DESC(ol_monitor_mode0_skip_foreign_peer,
-		 "Do not create foreign Addr1 peers on the mode-0 monitor TX helper");
+/* Never register a foreign mode-0 monitor TX destination in helper STA AST. */
 
 #define WMA_INJECTION_PEER_RSP_POLL_MS 5
 #define WMA_INJECTION_PEER_RSP_TIMEOUT_MS 500
@@ -589,8 +579,6 @@ wma_injection_get_active_ap_freq(tp_wma_handle wma, uint8_t *ap_vdev_id)
 			continue;
 
 		des_chan = wma->interfaces[i].vdev->vdev_mlme.des_chan;
-		wma_info("SAPMONDIAG tx-freq-candidate ap_vdev=%u active=1 des_freq=%u",
-			 i, des_chan ? des_chan->ch_freq : 0);
 		if (!des_chan || !des_chan->ch_freq)
 			continue;
 
@@ -608,10 +596,6 @@ wma_injection_get_active_ap_freq(tp_wma_handle wma, uint8_t *ap_vdev_id)
 	if (selected_freq) {
 		if (ap_vdev_id)
 			*ap_vdev_id = selected_vdev;
-		wma_info("SAPMONDIAG tx-freq-selected ap_vdev=%u freq=%u action=helper-channel-only",
-			 selected_vdev, selected_freq);
-	} else {
-		wma_warn("SAPMONDIAG tx-freq-unavailable reason=no-active-ap-channel");
 	}
 
 	return selected_freq;
@@ -2795,8 +2779,6 @@ QDF_STATUS wma_send_injection_frame_to_fw(tp_wma_handle wma_handle,
 				vdev_id, mode0_monitor_vif ? 1 : 0);
 			return QDF_STATUS_E_INVAL;
 		}
-		wma_info("SAPMONDIAG tx-freq-fallback mon_vdev=%u state=init sap_vdev=%u freq=%u action=create-isolated-helper",
-			 vdev_id, sap_vdev_id, tx_chanfreq);
 	}
 
 	/*
@@ -2944,23 +2926,14 @@ QDF_STATUS wma_send_injection_frame_to_fw(tp_wma_handle wma_handle,
 		}
 		mgmt_params.vdev_id = g_inj_tx_vdev.vdev_id;
 		tx_vdev_type = WMI_VDEV_TYPE_STA;
-		wma_info("SAPMONDIAG helper-ready mon_vdev=%u helper_vdev=%u sap_vdev=%u freq=%u frame_type=0x%02x subtype=0x%02x group=%u",
-			 vdev_id, g_inj_tx_vdev.vdev_id, sap_vdev_id,
-			 tx_chanfreq, fc_type, fc_subtype,
-			 is_group_da ? 1 : 0);
 		if (fc_type == 0x00 && !is_group_da && req->frame_len >= 24) {
-			if (mode0_monitor_vif &&
-			    ol_monitor_mode0_skip_foreign_peer) {
+			if (mode0_monitor_vif) {
 				/*
 				 * Preserve the raw frame addresses, but do not place Addr1 in
 				 * the hidden STA helper's firmware peer/AST namespace.
 				 * This is deliberately limited to con_mode=0 monitor VIF TX.
 				 */
 				foreign_peer_suppressed = true;
-				wma_info("MONDIAG mode0-peer-gate desc=%u mon_vdev=%u helper_vdev=%u "
-					 "addr1=%pM action=skip_foreign_peer raw_addrs=preserved",
-					 mgmt_params.desc_id, vdev_id,
-					 g_inj_tx_vdev.vdev_id, frame_data + 4);
 			} else {
 				status = wma_injection_ensure_unicast_peer(
 					wma_handle, frame_data + 4);

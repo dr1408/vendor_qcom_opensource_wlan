@@ -4619,9 +4619,9 @@ int wlan_hdd_set_mon_chan(struct hdd_adapter *adapter, qdf_freq_t freq,
 			  uint32_t bandwidth);
 
 /**
- * hdd_mode0_sap_monitor_quiesce_enabled() - Test-only SAP/monitor gate state
+ * hdd_mode0_sap_monitor_quiesce_enabled() - Mode-0 SAP/monitor gate state
  *
- * Return: true when the con_mode=0 SAP/monitor VDEV isolation test is enabled.
+ * Return: true in con_mode=0, where SAP/monitor VDEV isolation applies.
  */
 bool hdd_mode0_sap_monitor_quiesce_enabled(void);
 
@@ -4636,12 +4636,12 @@ bool hdd_mode0_sap_active_on_freq(struct hdd_context *hdd_ctx,
 				  qdf_freq_t freq);
 
 /**
- * hdd_mode0_quiesce_monitor_vdev() - Stop an UP monitor FW VDEV for test
+ * hdd_mode0_quiesce_monitor_vdev() - Stop an UP monitor FW VDEV beside SAP
  * @adapter: monitor adapter that remains allocated and netdev-open
  * @target_freq: SAP frequency that requires monitor quiescence
  * @reason: short diagnostic origin string
  *
- * This is deliberately limited to the opt-in con_mode=0 isolation test.  It
+ * This is limited to con_mode=0 SAP/monitor coexistence. It
  * drives the regular monitor MLME DOWN/STOP state machine; it never destroys
  * the monitor adapter or its Linux netdev.
  *

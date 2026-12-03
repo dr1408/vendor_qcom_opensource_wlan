@@ -5737,12 +5737,8 @@ struct ol_txrx_vdev_t *ol_txrx_get_vdev_from_soc_vdev_id(
 
 
 #ifdef FEATURE_MONITOR_MODE_SUPPORT
-/* Read-only: opt in when loading the experimental module. Global con_mode=4
- * is deliberately excluded to avoid duplicates on its working HTT RX path.
- */
-static bool ol_monitor_wmi_rx;
-module_param(ol_monitor_wmi_rx, bool, 0444);
-MODULE_PARM_DESC(ol_monitor_wmi_rx, "Copy on-channel WMI management RX to OL monitor VIF");
+/* Mode 0 uses the WMI management mirror. Mode 4 retains native HTT RX. */
+static const bool ol_monitor_wmi_rx = true;
 /* Counters are module-lifetime and exact even when diagnostic lines rate-limit. */
 static atomic64_t ol_monitor_wmi_seen = ATOMIC64_INIT(0);
 static atomic64_t ol_monitor_wmi_delivered = ATOMIC64_INIT(0);

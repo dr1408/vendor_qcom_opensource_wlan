@@ -5869,10 +5869,10 @@ int wlan_hdd_cfg80211_start_bss(struct hdd_adapter *adapter,
 	}
 
 	/*
-	 * Opt-in con_mode=0 isolation test.  This covers the reverse ordering
+	 * Con_mode=0 isolation. This covers the reverse ordering
 	 * from monitor-channel setup: wlan0mon was already UP on the channel and
 	 * hostapd is now starting a SAP/GO BSS there.  Quiesce only the firmware
-	 * monitor VDEV; retain the monitor adapter/netdev for the test.
+	 * monitor VDEV; retain the monitor adapter/netdev for TX.
 	 */
 	if (hdd_mode0_sap_monitor_quiesce_enabled()) {
 		mon_adapter = hdd_get_adapter(hdd_ctx, QDF_MONITOR_MODE);

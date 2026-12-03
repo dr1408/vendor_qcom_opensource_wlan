@@ -318,12 +318,8 @@ static int enable_11d = -1;
 static int enable_dfs_chan_scan = -1;
 static bool is_mode_change_psoc_idle_shutdown;
 
-/*
- * Opt-in only.  This is an isolation experiment for legacy-OL con_mode=0:
- * retain wlan0mon as a Linux netdev while preventing an UP monitor firmware
- * VDEV from coexisting with a same-channel SAP/GO VDEV.
- */
-static bool ol_monitor_mode0_sap_quiesce;
+/* Keep a same-channel SAP/GO isolated from the mode-0 monitor FW VDEV. */
+static const bool ol_monitor_mode0_sap_quiesce = true;
 
 #define HDD_MODE0_SAP_MON_QUIESCE_POLL_MS 10
 #define HDD_MODE0_SAP_MON_QUIESCE_TIMEOUT_MS 300
@@ -3123,6 +3119,9 @@ static int __hdd_mon_open(struct net_device *dev)
 
 	if (con_mode != QDF_GLOBAL_MONITOR_MODE &&
 	    ucfg_mlme_is_sta_mon_conc_supported(hdd_ctx->psoc)) {
+		/* STA scans can retune the radio while the mode-0 monitor opens. */
+		if (hdd_get_conparam() == QDF_GLOBAL_MISSION_MODE)
+			hdd_abort_mac_scan_all_adapters(hdd_ctx);
 		hdd_info("Acquire wakelock for STA + monitor mode");
 		qdf_wake_lock_acquire(&hdd_ctx->monitor_mode_wakelock,
 				      WIFI_POWER_EVENT_WAKELOCK_MONITOR_MODE);
@@ -3147,6 +3146,9 @@ static int __hdd_mon_open(struct net_device *dev)
 		return ret;
 
 	set_bit(DEVICE_IFACE_OPENED, &adapter->event_flags);
+	/* Reject new STA scans while open and drain any open-time race. */
+	if (hdd_get_conparam() == QDF_GLOBAL_MISSION_MODE)
+		hdd_abort_mac_scan_all_adapters(hdd_ctx);
 	wlan_hdd_netif_queue_control(adapter,
 					     WLAN_START_ALL_NETIF_QUEUE_N_CARRIER,
 					     WLAN_CONTROL_PATH);
@@ -9049,9 +9051,12 @@ int hdd_mode0_quiesce_monitor_vdev(struct hdd_adapter *adapter,
 		hdd_info("SAPMONDIAG quiesce-already-init mon_vdev=%u",
 			 adapter->vdev_id);
 		status = hdd_frame_inject_enable(adapter);
-		if (QDF_IS_STATUS_ERROR(status))
+		if (QDF_IS_STATUS_ERROR(status)) {
 			hdd_err("SAPMONDIAG injection-enable failed vdev=%u status=%d",
 				adapter->vdev_id, status);
+			hdd_objmgr_put_vdev_by_user(vdev, WLAN_OSIF_ID);
+			return qdf_status_to_os_return(status);
+		}
 		hdd_objmgr_put_vdev_by_user(vdev, WLAN_OSIF_ID);
 		return 0;
 	}
@@ -9102,11 +9107,14 @@ int hdd_mode0_quiesce_monitor_vdev(struct hdd_adapter *adapter,
 		return -ETIMEDOUT;
 	}
 
-	/* Keep the Linux monitor netdev/injection context alive for observation. */
+	/* Keep the Linux monitor netdev and injection context alive. */
 	status = hdd_frame_inject_enable(adapter);
-	if (QDF_IS_STATUS_ERROR(status))
+	if (QDF_IS_STATUS_ERROR(status)) {
 		hdd_err("SAPMONDIAG injection-enable failed vdev=%u status=%d",
 			adapter->vdev_id, status);
+		hdd_objmgr_put_vdev_by_user(vdev, WLAN_OSIF_ID);
+		return qdf_status_to_os_return(status);
+	}
 
 	hdd_info("SAPMONDIAG quiesce-complete origin=%s mon_vdev=%u "
 		 "target_freq=%u waited=%u cached_freq=%u",
@@ -21129,11 +21137,6 @@ module_param_cb(con_mode_epping, &con_mode_epping_ops,
 
 module_param_cb(fwpath, &fwpath_ops, &fwpath,
 		S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH);
-
-module_param_named(ol_monitor_mode0_sap_quiesce,
-			   ol_monitor_mode0_sap_quiesce, bool, 0644);
-MODULE_PARM_DESC(ol_monitor_mode0_sap_quiesce,
-	"opt-in con_mode=0 test: quiesce monitor FW VDEV for same-channel SAP/GO");
 
 module_param(enable_dfs_chan_scan, int, S_IRUSR | S_IRGRP | S_IROTH);
 

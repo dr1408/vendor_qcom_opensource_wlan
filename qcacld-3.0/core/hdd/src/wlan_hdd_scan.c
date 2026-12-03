@@ -52,6 +52,22 @@
 #define SCAN_DONE_EVENT_BUF_SIZE 4096
 #define RATE_MASK 0x7f
 
+/* Do not block ordinary STA scans when the monitor netdev is closed. */
+static bool hdd_mode0_monitor_blocks_sta_scan(struct hdd_context *hdd_ctx)
+{
+#ifdef FEATURE_MONITOR_MODE_SUPPORT
+	struct hdd_adapter *mon;
+
+	if (!hdd_ctx || hdd_get_conparam() != QDF_GLOBAL_MISSION_MODE)
+		return false;
+
+	mon = hdd_get_adapter(hdd_ctx, QDF_MONITOR_MODE);
+	return mon && test_bit(DEVICE_IFACE_OPENED, &mon->event_flags);
+#else
+	return false;
+#endif
+}
+
 /**
  * hdd_vendor_scan_callback() - Scan completed callback event
  * @hddctx: HDD context
@@ -475,6 +491,13 @@ static int __wlan_hdd_cfg80211_scan(struct wiphy *wiphy,
 	status = wlan_hdd_validate_context(hdd_ctx);
 	if (0 != status)
 		return status;
+
+	if (adapter->device_mode == QDF_STA_MODE &&
+	    hdd_mode0_monitor_blocks_sta_scan(hdd_ctx)) {
+		hdd_info_rl("MODE0MON reject STA scan vdev=%u source=%u while monitor is open",
+			    adapter->vdev_id, source);
+		return -EBUSY;
+	}
 
 	qdf_mtrace(QDF_MODULE_ID_HDD, QDF_MODULE_ID_HDD,
 		   TRACE_CODE_HDD_CFG80211_SCAN,
@@ -1300,6 +1323,12 @@ static int __wlan_hdd_cfg80211_sched_scan_start(struct wiphy *wiphy,
 	ret = wlan_hdd_validate_context(hdd_ctx);
 	if (ret)
 		return ret;
+
+	if (hdd_mode0_monitor_blocks_sta_scan(hdd_ctx)) {
+		hdd_info_rl("MODE0MON reject scheduled STA scan vdev=%u while monitor is open",
+			    adapter->vdev_id);
+		return -EBUSY;
+	}
 
 	pno_offload_enabled = ucfg_scan_is_pno_offload_enabled(hdd_ctx->psoc);
 	if (!pno_offload_enabled) {
