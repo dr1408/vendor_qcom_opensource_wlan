@@ -854,13 +854,17 @@ restart_failed:
 	}
 
 	/*
-	 * Firmware vdev array supports IDs 0..(num_vdevs-1).  num_vdevs is
-	 * at most CFG_TGT_NUM_VDEV (typically 4) and may be decremented by 1
-	 * for NAN → 3.  Use (CFG_TGT_NUM_VDEV - 2) as safe ceiling so we
-	 * never exceed the firmware's internal array.
+	 * Firmware vdev array supports IDs 0..(num_vdevs-1).  The previous
+	 * CFG_TGT_NUM_VDEV - 2 ceiling was too conservative for STA + monitor
+	 * + SAP concurrency: with vdevs 0, 1 and 2 occupied, it prevented the
+	 * isolated injection helper from using the valid final slot (vdev 3).
+	 * Bound the search by both the firmware-reported interface count and
+	 * the compiled target limit, while preserving the existing checks that
+	 * reject occupied and monitor slots.  This does not reuse the SAP vdev.
 	 */
 	{
-		int fw_max_vid = CFG_TGT_NUM_VDEV - 2;
+		int fw_max_vid = min_t(int, wma->max_bssid,
+				      CFG_TGT_NUM_VDEV) - 1;
 
 		if (fw_max_vid >= (int)wma->max_bssid)
 			fw_max_vid = (int)wma->max_bssid - 1;
