@@ -865,7 +865,7 @@ enum wlan_wds_mode {
  * monitor_mode_conc - Monitor mode concurrency supported
  * @Min: 0
  * @Max: 1
- * @Default: 0
+ * @Default: 1
  *
  * Related: None
  *
@@ -883,7 +883,7 @@ enum wlan_wds_mode {
 	"monitor_mode_concurrency", \
 	MONITOR_MODE_CONC_NO_SUPPORT, \
 	MONITOR_MODE_CONC_MAX, \
-	MONITOR_MODE_CONC_NO_SUPPORT, \
+	MONITOR_MODE_CONC_STA_SCAN_MON, \
 	CFG_VALUE_OR_DEFAULT, \
 	"Monitor mode concurrency supported")
 
